@@ -129,14 +129,23 @@ fn sync_directory(dir: &Path) -> Result<(), DurableError> {
 }
 fn read_anchor(path: &Path) -> Result<Option<Anchor>, DurableError> {
     require_regular_or_absent(path)?;
-    if !path.exists() {
-        return Ok(None);
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(DurableError::Io(e)),
+    };
+    let metadata = file.metadata()?;
+    if !metadata.file_type().is_file() {
+        return Err(DurableError::InvalidPath);
     }
-    let metadata = fs::metadata(path)?;
     if metadata.len() > ANCHOR_LIMIT as u64 {
         return Err(DurableError::CorruptAnchor);
     }
-    let bytes = fs::read(path)?;
+    let mut bytes = Vec::new();
+    file.take(ANCHOR_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > ANCHOR_LIMIT {
+        return Err(DurableError::CorruptAnchor);
+    }
     let anchor: Anchor = serde_json::from_slice(&bytes).map_err(|_| DurableError::CorruptAnchor)?;
     if !anchor.valid() {
         return Err(DurableError::CorruptAnchor);
@@ -169,7 +178,10 @@ fn write_anchor(
         return Err(DurableError::Io(error));
     }
     drop(file);
-    fs::rename(&temp, path)?;
+    if let Err(error) = fs::rename(&temp, path) {
+        let _ = fs::remove_file(&temp);
+        return Err(DurableError::Io(error));
+    }
     if inject {
         return Err(DurableError::InjectedWriteFailure);
     }
@@ -586,6 +598,12 @@ impl<T: WitnessTransport> WitnessedTape<T> {
     pub fn append_signed(&mut self, line: &str) -> Result<Checkpoint, DurableError> {
         if self.blocked || self.local.poisoned {
             return Err(DurableError::NeedsRecovery);
+        }
+        if line.as_bytes().contains(&b'\n')
+            || line.as_bytes().contains(&b'\r')
+            || line.len() > MAX_INPUT_BYTES
+        {
+            return Err(DurableError::TooLarge);
         }
         let planned = self.local.verified.prepare_line(line)?.checkpoint().clone();
         let previous = self.local.checkpoint();

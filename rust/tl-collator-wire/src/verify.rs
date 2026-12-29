@@ -89,19 +89,31 @@ pub(crate) fn public_key(s: &str) -> Result<PublicKey, VerifyError> {
     PublicKey::from_slice(&bytes).map_err(|_| VerifyError::Invalid("publicKey"))
 }
 
-/// Verifies a 64-byte compact ECDSA signature on a prehashed 32-byte message.
-/// Neither DER nor Bitcoin-message-prefix signatures are accepted.
+/// Verifies a canonical lowercase 64-byte low-S compact ECDSA signature on a
+/// prehashed 32-byte message. Neither DER nor Bitcoin-message-prefix signatures
+/// are accepted.
 pub fn verify_compact(
     message_hex: &str,
     signature_hex: &str,
     key: &PublicKey,
 ) -> Result<(), VerifyError> {
+    if !signature_hex
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return Err(VerifyError::Invalid("hex"));
+    }
     let message = hex_bytes(message_hex, 32)?;
     let digest: [u8; 32] = message
         .try_into()
         .map_err(|_| VerifyError::Invalid("digest"))?;
     let signature = hex_bytes(signature_hex, 64)?;
     let signature = Signature::from_compact(&signature).map_err(|_| VerifyError::BadSignature)?;
+    let mut normalized = signature;
+    normalized.normalize_s();
+    if normalized != signature {
+        return Err(VerifyError::BadSignature);
+    }
     Secp256k1::verification_only()
         .verify_ecdsa(&Message::from_digest(digest), &signature, key)
         .map_err(|_| VerifyError::BadSignature)
@@ -220,6 +232,7 @@ impl VerifiedReplay {
     }
 
     fn prepare_entry(&self, entry: &Value) -> Result<PreparedAppend, VerifyError> {
+        crate::unsafe_field(entry, 0)?;
         if u64_field(entry, "v")? != 1 {
             return Err(VerifyError::Invalid("v"));
         }
@@ -294,21 +307,36 @@ impl VerifiedReplay {
         let trader = str_field(order, "traderPubKey")?;
         let trader_pubkey = public_key(trader)?;
         verify_compact(id, str_field(order, "sigTrader")?, &trader_pubkey)?;
-        let owner = trader.to_ascii_lowercase();
-        if matches!(kind, "CANCEL" | "REPLACE") {
-            let name = if kind == "CANCEL" {
-                "cancelsOrderId"
-            } else {
-                "replacesOrderId"
-            };
-            let target = str_field(order, name)?;
-            if !lowercase_hash(target) {
-                return Err(VerifyError::Invalid(name));
+        let owner: String = trader_pubkey
+            .serialize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        match kind {
+            "NEW" => {
+                if order.get("cancelsOrderId").is_some() || order.get("replacesOrderId").is_some() {
+                    return Err(VerifyError::Invalid("kind"));
+                }
             }
-            let previous = self.owners.get(target).ok_or(VerifyError::UnknownOrder)?;
-            if previous != &owner {
-                return Err(VerifyError::NotOwner);
+            "CANCEL" | "REPLACE" => {
+                let (name, forbidden) = if kind == "CANCEL" {
+                    ("cancelsOrderId", "replacesOrderId")
+                } else {
+                    ("replacesOrderId", "cancelsOrderId")
+                };
+                if order.get(forbidden).is_some() {
+                    return Err(VerifyError::Invalid(forbidden));
+                }
+                let target = str_field(order, name)?;
+                if !lowercase_hash(target) {
+                    return Err(VerifyError::Invalid(name));
+                }
+                let previous = self.owners.get(target).ok_or(VerifyError::UnknownOrder)?;
+                if previous != &owner {
+                    return Err(VerifyError::NotOwner);
+                }
             }
+            _ => return Err(VerifyError::Invalid("kind")),
         }
         if tape_entry_hash(entry)? != entry_hash {
             return Err(VerifyError::BadEntryHash);

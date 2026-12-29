@@ -302,3 +302,43 @@ fn exact_cas_checks_prev_hash_and_owner_count() {
         }
     );
 }
+#[test]
+fn sec_col4_invalid_challenge_in_cas_signed_does_not_mutate_state() {
+    use tl_collator_wire::durable::WitnessTransport;
+    let t = Tmp::new();
+    let mut service = open(&t);
+    let genesis = service.checkpoint();
+    assert!(service
+        .cas_signed(&genesis, &entry(1, "", order(301)), "bad-challenge")
+        .is_err());
+    assert!(service
+        .cas_signed(&genesis, &entry(1, "", order(301)), &"0".repeat(64))
+        .is_err());
+    assert_eq!(service.checkpoint(), genesis);
+    assert_eq!(fs::read(t.tape()).unwrap(), b"");
+}
+#[test]
+fn sec_col5_wrong_scope_fails_before_mutating_torn_tape() {
+    use std::io::Write;
+    let t = Tmp::new();
+    let mut service = open(&t);
+    let c1 = service
+        .compare_and_swap(&service.checkpoint(), &entry(1, "", order(302)))
+        .unwrap();
+    assert_eq!(c1.last_seq, 1);
+    drop(service);
+    let mut f = fs::OpenOptions::new().append(true).open(t.tape()).unwrap();
+    f.write_all(b"{\"torn\":1").unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+    let before = fs::read(t.tape()).unwrap();
+    assert!(matches!(
+        WitnessService::open(t.path(), config("BTC"), &[5u8; 32]),
+        Err(Error::InvalidStoredScope)
+    ));
+    assert_eq!(
+        fs::read(t.tape()).unwrap(),
+        before,
+        "wrong scope must fail before DurableTape truncates torn tail"
+    );
+}
