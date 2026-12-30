@@ -194,7 +194,7 @@ fn exact_integer_token(text: &str) -> Option<i128> {
         }
         digits.push_str(&"0".repeat(extra));
     } else {
-        let cut = usize::try_from(-shift).ok()?;
+        let cut = usize::try_from(shift.checked_neg()?).ok()?;
         if cut >= digits.len()
             || digits.as_bytes()[digits.len() - cut..]
                 .iter()
@@ -272,6 +272,9 @@ fn canon(value: &Value, depth: usize, out: &mut String) -> Result<(), Error> {
             out.push('}');
         }
     }
+    if out.len() > MAX_INPUT_BYTES {
+        return Err(Error::TooLarge);
+    }
     Ok(())
 }
 pub fn canonical_json(value: &Value) -> Result<String, Error> {
@@ -286,7 +289,7 @@ pub fn sha256_hex(body: &str) -> String {
     let result = Sha256::digest(body.as_bytes());
     result.iter().map(|b| format!("{b:02x}")).collect()
 }
-fn unsafe_field(value: &Value, depth: usize) -> Result<(), Error> {
+pub(crate) fn unsafe_field(value: &Value, depth: usize) -> Result<(), Error> {
     if depth >= MAX_DEPTH && (value.is_array() || value.is_object()) {
         return Err(Error::TooDeep);
     }
@@ -321,6 +324,7 @@ pub fn order_id(envelope: &Value) -> Result<String, Error> {
 }
 pub fn tape_entry_hash(entry: &Value) -> Result<String, Error> {
     let obj = entry.as_object().ok_or(Error::NotAnObject)?;
+    unsafe_field(entry, 0)?;
     let mut selected = Map::new();
     for key in ["v", "collatorId", "seq", "prevHash", "receivedTs", "order"] {
         selected.insert(
@@ -346,6 +350,10 @@ pub fn tape_signature_hash(entry: &Value, entry_hash: &str) -> Result<String, Er
         .get("orderId")
         .and_then(Value::as_str)
         .ok_or(Error::MissingField)?;
+    if seq.contains('|') || prev.contains('|') || order_id.contains('|') || entry_hash.contains('|')
+    {
+        return Err(Error::InvalidJson);
+    }
     Ok(sha256_hex(&format!("{seq}|{prev}|{order_id}|{entry_hash}")))
 }
 #[cfg(test)]
@@ -398,5 +406,35 @@ mod tests {
             })
             .unwrap()
         );
+    }
+    #[test]
+    fn sec_col1_i64_min_exponent_returns_error_without_panic() {
+        assert_eq!(
+            parse_canonical_text(r#"{"a":1e-9223372036854775808}"#),
+            Err(Error::InvalidNumber)
+        );
+        assert_eq!(
+            parse_canonical_text(r#"{"a":0.1e-9223372036854775807}"#),
+            Err(Error::InvalidNumber)
+        );
+    }
+    #[test]
+    fn sec_col2_tape_hash_rejects_unsafe_keys_and_sig_hash_rejects_delimiter() {
+        let poisoned = parse_canonical_text(
+            r#"{"v":1,"collatorId":"c","seq":1,"prevHash":"","receivedTs":1,"order":{"orderId":"aa"},"__proto__":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(tape_entry_hash(&poisoned), Err(Error::UnsafeKey));
+
+        let piped = parse_canonical_text(
+            r#"{"v":1,"collatorId":"c","seq":1,"prevHash":"a|b","receivedTs":1,"order":{"orderId":"aa"}}"#,
+        )
+        .unwrap();
+        assert_eq!(tape_signature_hash(&piped, "bb"), Err(Error::InvalidJson));
+        let clean = parse_canonical_text(
+            r#"{"v":1,"collatorId":"c","seq":1,"prevHash":"","receivedTs":1,"order":{"orderId":"aa"}}"#,
+        )
+        .unwrap();
+        assert_eq!(tape_signature_hash(&clean, "b|c"), Err(Error::InvalidJson));
     }
 }

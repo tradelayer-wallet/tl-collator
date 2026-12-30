@@ -289,3 +289,85 @@ fn torn_line_over_size_limit_fails_before_allocation() {
         Err(VerifyError::TooLarge)
     ));
 }
+#[test]
+fn sec_col2_top_level_unsafe_key_on_tape_entry_is_rejected() {
+    let s = Synthetic::new();
+    let mut v = s.verifier(8);
+    let mut e = s.tape(1, "", s.order("NEW", &s.trader, None, "1001"));
+    e["__proto__"] = json!({"polluted": true});
+    assert_eq!(
+        feed(&mut v, &e),
+        Err(VerifyError::Canon(tl_collator_wire::Error::UnsafeKey))
+    );
+    assert_eq!(v.checkpoint().last_seq, 0);
+}
+#[test]
+fn sec_col3_uppercase_sig_cross_kind_refs_and_uncompressed_owner_normalization() {
+    let s = Synthetic::new();
+    let k = PublicKey::from_secret_key(&s.secp, &s.trader);
+    let digest = sha256_hex("case-malleability-test");
+    let sig = s.sign(&digest, &s.trader);
+    assert_eq!(verify_compact(&digest, &sig, &k), Ok(()));
+    assert_eq!(
+        verify_compact(&digest, &sig.to_ascii_uppercase(), &k),
+        Err(VerifyError::Invalid("hex"))
+    );
+
+    // Uncompressed pubkey CANCEL of a compressed pubkey NEW order matches canonical owner
+    let mut v = s.verifier(8);
+    let first = s.order("NEW", &s.trader, None, "1101");
+    let h1 = feed(&mut v, &s.tape(1, "", first.clone())).unwrap();
+    let target = first["orderId"].as_str().unwrap();
+
+    // NEW order carrying cancelsOrderId is rejected
+    let mut bad_new = json!({
+        "v":1,"kind":"NEW",
+        "body":{"v":1,"market":"SPOT:LTC/USDT","side":"BUY","px":"72.50","qty":"10.0",
+            "visibility":{"kind":"PUBLIC"},"clientTs":1700000000000_u64},
+        "traderPubKey":s.public(&s.trader),
+        "clientNonce":"1102",
+        "cancelsOrderId":target,
+    });
+    let bad_id = order_id(&bad_new).unwrap();
+    bad_new["orderId"] = json!(bad_id);
+    bad_new["sigTrader"] = json!(s.sign(&bad_id, &s.trader));
+    assert_eq!(
+        feed(&mut v, &s.tape(2, &h1.last_hash, bad_new)),
+        Err(VerifyError::Invalid("kind"))
+    );
+
+    // CANCEL carrying replacesOrderId is rejected
+    let mut bad_cancel = json!({
+        "v":1,"kind":"CANCEL",
+        "body":{"v":1,"market":"SPOT:LTC/USDT","side":"BUY","px":"72.50","qty":"10.0",
+            "visibility":{"kind":"PUBLIC"},"clientTs":1700000000000_u64},
+        "traderPubKey":s.public(&s.trader),
+        "clientNonce":"1103",
+        "cancelsOrderId":target,
+        "replacesOrderId":target,
+    });
+    let bad_cid = order_id(&bad_cancel).unwrap();
+    bad_cancel["orderId"] = json!(bad_cid);
+    bad_cancel["sigTrader"] = json!(s.sign(&bad_cid, &s.trader));
+    assert_eq!(
+        feed(&mut v, &s.tape(2, &h1.last_hash, bad_cancel)),
+        Err(VerifyError::Invalid("replacesOrderId"))
+    );
+
+    // Same key encoded uncompressed (65 bytes) is recognized as the same owner
+    let uncompressed = encode_hex(&k.serialize_uncompressed());
+    let mut cancel_uncomp = json!({
+        "v":1,"kind":"CANCEL",
+        "body":{"v":1,"market":"SPOT:LTC/USDT","side":"BUY","px":"72.50","qty":"10.0",
+            "visibility":{"kind":"PUBLIC"},"clientTs":1700000000000_u64},
+        "traderPubKey":uncompressed,
+        "clientNonce":"1104",
+        "cancelsOrderId":target,
+    });
+    let cid = order_id(&cancel_uncomp).unwrap();
+    cancel_uncomp["orderId"] = json!(cid);
+    cancel_uncomp["sigTrader"] = json!(s.sign(&cid, &s.trader));
+    let h2 = feed(&mut v, &s.tape(2, &h1.last_hash, cancel_uncomp)).unwrap();
+    assert_eq!(h2.last_seq, 2);
+    assert_eq!(v.owner_of(&cid), Some(s.public(&s.trader).as_str()));
+}

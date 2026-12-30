@@ -29,15 +29,27 @@ mod unix_cli {
         Ok(())
     }
     fn load_private_key(path: &Path, dir: &Path) -> Result<[u8; 32]> {
-        let metadata = fs::symlink_metadata(path)?;
+        let dir_uid = fs::symlink_metadata(dir)?.uid();
+        let sym_meta = fs::symlink_metadata(path)?;
+        if !sym_meta.file_type().is_file() {
+            return Err("witness key file must be regular, restricted (0600), <=128 bytes".into());
+        }
+        let file = fs::File::open(path)?;
+        let metadata = file.metadata()?;
         if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 || metadata.len() > 128
         {
             return Err("witness key file must be regular, restricted (0600), <=128 bytes".into());
         }
-        if metadata.uid() != fs::symlink_metadata(dir)?.uid() {
+        if metadata.uid() != dir_uid {
             return Err("witness key owner does not match store owner".into());
         }
-        let mut raw = fs::read(path)?;
+        let mut raw = Vec::new();
+        file.take(129).read_to_end(&mut raw)?;
+        if raw.len() > 128 {
+            raw.fill(0);
+            let _ = std::hint::black_box(&raw);
+            return Err("witness key file must be regular, restricted (0600), <=128 bytes".into());
+        }
         let mut secret = [0u8; 32];
         let decode = (|| -> Result<()> {
             let text = std::str::from_utf8(&raw)?;
@@ -51,6 +63,7 @@ mod unix_cli {
             Ok(())
         })();
         raw.fill(0);
+        let _ = std::hint::black_box(&raw);
         decode?;
         Ok(secret)
     }
@@ -87,13 +100,21 @@ mod unix_cli {
         };
         let service = WitnessService::open(&directory, config, &private);
         private.fill(0);
+        let _ = std::hint::black_box(&private);
         let mut service = service?;
         if mode == "latest" {
             return Ok(service.attest_latest(&args[1])?);
         }
+        WitnessService::validate_challenge(&args[4])?;
+        let last_seq: u64 = args[1].parse()?;
+        let last_hash = if last_seq == 0 && args[2] == "-" {
+            String::new()
+        } else {
+            args[2].clone()
+        };
         let expected = Checkpoint {
-            last_seq: args[1].parse()?,
-            last_hash: args[2].clone(),
+            last_seq,
+            last_hash,
             seen_orders: args[3].parse()?,
         };
         // Only a single size-bounded complete signed entry is accepted from

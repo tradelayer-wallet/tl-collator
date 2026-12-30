@@ -324,3 +324,20 @@ fn remote_wrong_network_scope_is_rejected_before_mutation() {
     ));
     assert!(!localdir.anchor().exists());
 }
+#[test]
+fn sec_col4_newline_in_witnessed_append_rejected_before_remote_cas() {
+    let localdir = Dir::new();
+    let remotedir = Dir::new();
+    let mut w = open(&localdir, service(&remotedir)).unwrap();
+    let with_nl = format!("{}\n", entry(1, "", 1701));
+    assert!(matches!(
+        w.append_signed(&with_nl),
+        Err(DurableError::TooLarge)
+    ));
+    assert!(!w.is_blocked());
+    assert_eq!(w.checkpoint().last_seq, 0);
+    drop(w);
+    // Remote witness was never mutated by the rejected newline entry
+    let remote = service(&remotedir);
+    assert_eq!(remote.checkpoint().last_seq, 0);
+}

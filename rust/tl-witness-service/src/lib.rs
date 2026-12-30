@@ -11,8 +11,9 @@ use serde_json::{json, Value};
 use std::{
     fmt,
     fs::{self, File, OpenOptions},
-    io::Write,
-    path::Path,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
 use tl_collator_wire::{
     canonical_json,
@@ -24,6 +25,8 @@ use tl_collator_wire::{
 };
 
 const DOMAIN: &str = "TradeLayer/collator/checkpoint/v1";
+const SCOPE_LIMIT: usize = 4096;
+static SCOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 pub enum Error {
@@ -100,53 +103,86 @@ impl Config {
     }
 }
 
-/// Immutable scope metadata. The independent host filesystem must be
-/// controlled by the witness operator. A missing scope alongside preexisting
-/// signed tape history fails closed: do not silently reassign old entries
-/// to a new network, stream, epoch, or signing key.
-fn pin_scope(
-    directory: &Path,
-    config: &Config,
-    witness_key: &str,
-    state: &Checkpoint,
-) -> Result<(), Error> {
-    let directory = fs::canonicalize(directory).map_err(|_| Error::InvalidStoredScope)?;
-    let path = directory.join("witness.scope");
+fn scope_bytes(config: &Config, witness_key: &str) -> Result<Vec<u8>, Error> {
     let expected = json!({
         "v":1, "collatorId":config.collator_id,
         "collatorPubKey":config.collator_pubkey,
         "network":config.network, "stream":config.stream,
         "epoch":config.epoch,"witnessPubKey":witness_key,
     });
-    let encoded = serde_json::to_vec(&expected).map_err(|_| Error::InvalidStoredScope)?;
+    serde_json::to_vec(&expected).map_err(|_| Error::InvalidStoredScope)
+}
+
+fn verify_existing_scope(directory: &Path, encoded: &[u8]) -> Result<bool, Error> {
+    let directory = fs::canonicalize(directory).map_err(|_| Error::InvalidStoredScope)?;
+    let path = directory.join("witness.scope");
     match fs::symlink_metadata(&path) {
         Ok(metadata) => {
-            if !metadata.file_type().is_file() || metadata.len() != encoded.len() as u64 {
+            if !metadata.file_type().is_file() || metadata.len() > SCOPE_LIMIT as u64 {
                 return Err(Error::InvalidStoredScope);
             }
-            let actual = fs::read(&path).map_err(|_| Error::InvalidStoredScope)?;
+            let file = File::open(&path).map_err(|_| Error::InvalidStoredScope)?;
+            let open_meta = file.metadata().map_err(|_| Error::InvalidStoredScope)?;
+            if !open_meta.file_type().is_file() || open_meta.len() > SCOPE_LIMIT as u64 {
+                return Err(Error::InvalidStoredScope);
+            }
+            let mut actual = Vec::new();
+            file.take(SCOPE_LIMIT as u64 + 1)
+                .read_to_end(&mut actual)
+                .map_err(|_| Error::InvalidStoredScope)?;
             if actual != encoded {
                 return Err(Error::InvalidStoredScope);
             }
+            Ok(true)
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            if state.last_seq != 0 {
-                return Err(Error::InvalidStoredScope);
-            }
-            let mut file = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
-                .map_err(|_| Error::InvalidStoredScope)?;
-            file.write_all(&encoded)
-                .and_then(|_| file.sync_all())
-                .map_err(|_| Error::InvalidStoredScope)?;
-            File::open(&directory)
-                .and_then(|f| f.sync_all())
-                .map_err(|_| Error::InvalidStoredScope)?;
-        }
-        Err(_) => return Err(Error::InvalidStoredScope),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(_) => Err(Error::InvalidStoredScope),
     }
+}
+
+fn unique_scope_temp(directory: &Path) -> PathBuf {
+    let n = SCOPE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    directory.join(format!(".witness.scope.tmp.{}.{}", std::process::id(), n))
+}
+
+/// Immutable scope metadata. The independent host filesystem must be
+/// controlled by the witness operator. A missing scope alongside preexisting
+/// signed tape history fails closed: do not silently reassign old entries
+/// to a new network, stream, epoch, or signing key.
+fn pin_scope(directory: &Path, encoded: &[u8], state: &Checkpoint) -> Result<(), Error> {
+    if verify_existing_scope(directory, encoded)? {
+        return Ok(());
+    }
+    if state.last_seq != 0 {
+        return Err(Error::InvalidStoredScope);
+    }
+    let directory = fs::canonicalize(directory).map_err(|_| Error::InvalidStoredScope)?;
+    let path = directory.join("witness.scope");
+    let temp = unique_scope_temp(&directory);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&temp).map_err(|_| Error::InvalidStoredScope)?;
+    if file
+        .write_all(encoded)
+        .and_then(|_| file.sync_all())
+        .is_err()
+    {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::InvalidStoredScope);
+    }
+    drop(file);
+    if fs::rename(&temp, &path).is_err() {
+        let _ = fs::remove_file(&temp);
+        return Err(Error::InvalidStoredScope);
+    }
+    File::open(&directory)
+        .and_then(|f| f.sync_all())
+        .map_err(|_| Error::InvalidStoredScope)?;
     Ok(())
 }
 
@@ -205,6 +241,10 @@ impl WitnessService {
         if collator_pubkey == witness_pubkey {
             return Err(Error::InvalidKey);
         }
+        let encoded_scope = scope_bytes(&config, &witness_pubkey_hex)?;
+        // Fail closed before opening or recovering the durable tape if a stored
+        // scope already exists for a different network, stream, epoch, or key.
+        verify_existing_scope(directory, &encoded_scope)?;
         let tape = DurableTape::open(
             directory,
             "witness",
@@ -216,7 +256,7 @@ impl WitnessService {
         // Bind persistent records to a single network/stream/epoch and the
         // collator + witness identities. This happens while the tape OS lock
         // is held, so competing service instances cannot race the first pin.
-        pin_scope(directory, &config, &witness_pubkey_hex, &tape.checkpoint())?;
+        pin_scope(directory, &encoded_scope, &tape.checkpoint())?;
         Ok(Self {
             tape,
             witness_private_key,
@@ -226,6 +266,13 @@ impl WitnessService {
             stream: config.stream,
             epoch: config.epoch,
         })
+    }
+    pub fn validate_challenge(challenge: &str) -> Result<(), Error> {
+        if valid_challenge(challenge) {
+            Ok(())
+        } else {
+            Err(Error::InvalidChallenge)
+        }
     }
     pub fn public_key(&self) -> &str {
         &self.witness_pubkey_hex
@@ -283,6 +330,12 @@ impl WitnessService {
     }
 }
 
+impl Drop for WitnessService {
+    fn drop(&mut self) {
+        self.witness_private_key.non_secure_erase();
+    }
+}
+
 impl WitnessTransport for WitnessService {
     fn latest(&mut self, challenge: &str) -> Result<String, WitnessTransportError> {
         self.attest_latest(challenge)
@@ -294,6 +347,9 @@ impl WitnessTransport for WitnessService {
         signed_entry: &str,
         challenge: &str,
     ) -> Result<String, WitnessTransportError> {
+        if !valid_challenge(challenge) {
+            return Err(WitnessTransportError::Unavailable);
+        }
         self.compare_and_swap(expected, signed_entry)
             .map_err(|_| WitnessTransportError::Unavailable)?;
         self.attest_latest(challenge)
